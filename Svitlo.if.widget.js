@@ -305,12 +305,12 @@ function halfHours(day) {
 //   After that the state is unknown: error is true and the widget says so instead of silently showing "no alarm".
 // - A rejected key (401/403) is reported as an error at once.
 // - The API allows 1 request per minute; a 429 says how long to wait, and the widget asks iOS to refresh then.
-// Returns {level: "red" | "yellow" | null, since: ISO string | "", retryAt: ms | 0, error: boolean, denied: boolean}.
+// Returns {level: "red" | "yellow" | null, since: ISO string | "", retryAt: ms | 0, error: boolean, denied: boolean, reason: why the state is unknown}.
 async function fetchAlertLevel(now = Date.now(), apiKey = ALERTS_API_KEY) {
   if (!apiKey) return {level: null, since: "", retryAt: 0, error: false, denied: false};
   const fm = FileManager.local();
   const path = fm.joinPath(fm.documentsDirectory(), `ukrainealarm-${ALERTS_REGION_ID}.json`);
-  let state = {level: null, since: "", okAt: 0, nextAllowedAt: 0, lastRequestAt: 0, denied: false};
+  let state = {level: null, since: "", okAt: 0, nextAllowedAt: 0, lastRequestAt: 0, denied: false, reason: ""};
   const load = () => { try { if (fm.fileExists(path)) state = {...state, ...JSON.parse(fm.readString(path))}; } catch (e) {} };
   const save = () => { try { fm.writeString(path, JSON.stringify(state)); } catch (e) {} };
   load();
@@ -318,7 +318,7 @@ async function fetchAlertLevel(now = Date.now(), apiKey = ALERTS_API_KEY) {
   const last = (retryAt = 0) => {
     const fresh = state.okAt && now - state.okAt <= ALERT_STALE_MS;
     const level = fresh ? state.level : null;
-    return {level, since: level ? state.since || "" : "", retryAt, error: !fresh || !!state.denied, denied: !!state.denied};
+    return {level, since: level ? state.since || "" : "", retryAt, error: !fresh || !!state.denied, denied: !!state.denied, reason: state.reason || "невідомо"};
   };
   // A failed request: another widget may have received a good answer meanwhile, so its saved state is read first.
   const failed = (changes = {}) => {
@@ -340,12 +340,15 @@ async function fetchAlertLevel(now = Date.now(), apiKey = ALERTS_API_KEY) {
       const seconds = parseInt((String(text).match(/(\d+)\s*second/i) || [])[1], 10);
       const nextAllowedAt = now + ((Number.isFinite(seconds) ? seconds : 60) + 2) * 1000;
       console.log(`Alerts: 429, next request after ${new Date(nextAllowedAt).toISOString()}`);
-      return failed({nextAllowedAt});
+      return failed({nextAllowedAt, reason: "ліміт запитів"});
     }
     console.log(`Alerts: region ${ALERTS_REGION_ID}, HTTP ${code}, ${String(text).replace(/\s+/g, " ").slice(0, 400)}`);
-    if (code !== 200) return failed({denied: code === 401 || code === 403});
+    if (code !== 200) {
+      const denied = code === 401 || code === 403;
+      return failed({denied, reason: denied ? "ключ відхилено" : `помилка ${code}`});
+    }
     const json = JSON.parse(text);
-    if (!json || typeof json !== "object") return failed();
+    if (!json || typeof json !== "object") return failed({reason: "дивна відповідь"});
     // Collect every AIR alert with its levels: [{level, createdAt}].
     const found = [];
     (Array.isArray(json) ? json : [json]).forEach(region => (region && region.activeAlerts || []).forEach(alert => {
@@ -365,9 +368,10 @@ async function fetchAlertLevel(now = Date.now(), apiKey = ALERTS_API_KEY) {
     state.okAt = now;
     state.nextAllowedAt = 0;
     state.denied = false;
+    state.reason = "";
     save();
     return last();
-  } catch (e) { console.log(`Alerts: ${e.message}`); return failed(); }
+  } catch (e) { console.log(`Alerts: ${e.message}`); return failed({reason: "немає зв'язку"}); }
 }
 
 // ==================== 6. СПОВІЩЕННЯ ====================
@@ -843,8 +847,8 @@ function addBand(band, {view, queue, danger, dangerSince, alertError}, width) {
     row(cell, "center", line => write(line, DANGER[danger].caption, 9, ON_BAND, {weight: "semibold"}));
   } else {
     column(width - side * 2, "center",
-      line => write(line, alertError ? "Помилка Alert" : CITY, 14, ON_BAND, {weight: "semibold", squeeze: 0.7}),
-      line => soft(line, `черга ${queue}`));
+      line => write(line, CITY, 14, ON_BAND, {weight: "semibold", squeeze: 0.7}),
+      line => soft(line, alertError ? `${queue} · тривоги: ${alertError}` : `черга ${queue}`));
   }
 
   column(side, "right", view ? line => {
@@ -952,9 +956,9 @@ function smallWidget({view, queue, danger, alertError, problem}, now) {
     const state = view ? view.state : "none";
     drawSymbol(band, POWER[state].icon, 11, 13, ON_BAND);
     band.addSpacer(4);
-    write(band, alertError ? "Помилка Alert" : POWER[state].short, 12, ON_BAND, {weight: "semibold", squeeze: 0.6});
+    write(band, POWER[state].short, 12, ON_BAND, {weight: "semibold", squeeze: 0.6});
     band.addSpacer();
-    write(band, `черга ${queue}`, 10, ON_BAND_SOFT);
+    write(band, alertError ? "тривоги: ?" : `черга ${queue}`, 10, ON_BAND_SOFT);
   }
   const body = page.addStack();
   body.layoutVertically();
@@ -985,7 +989,7 @@ function shortForecast(view) {
 function lockWidget(family, {view, queue, danger, alertError}, now) {
   const widget = createWidget(view, now);
   const shortProblem = queue === "?" ? "Вкажіть чергу" : "Немає графіка";
-  const warning = danger ? DANGER[danger].short : alertError ? "Alert: ?" : "";
+  const warning = danger ? DANGER[danger].short : alertError ? "Тривоги: ?" : "";
   if (family === "accessoryInline") {
     write(widget, [warning, queue, view ? shortForecast(view) : shortProblem].filter(Boolean).join(" · "), 12, WHITE);
     return widget;
@@ -1005,7 +1009,7 @@ function lockWidget(family, {view, queue, danger, alertError}, now) {
   });
   const event = view && view.event;
   const details = !view ? "Торкніться, щоб оновити" : event && event.from > now ? `Вимкнуть на ${inHours((event.to - event.from) / MINUTE)}, до ${endTime(event.to)}` : event ? `Ще ${headline(view)[1]}` : `Черга ${queue}`;
-  row(widget, "left", line => write(line, danger ? DANGER[danger].caption : alertError ? "Помилка Alert" : details, 12, WHITE, {weight: danger ? "semibold" : "regular", squeeze: 0.6}));
+  row(widget, "left", line => write(line, danger ? DANGER[danger].caption : alertError ? `Тривоги: ${alertError}` : details, 12, WHITE, {weight: danger ? "semibold" : "regular", squeeze: 0.6}));
   if (view && view.known) {
     widget.addSpacer(4);
     row(widget, "left", line => {
@@ -1041,7 +1045,7 @@ async function run() {
     try { await planReminders(view, queue); } catch (e) { console.log(`Нагадування: ${e.message}`); }
   }
   const info = {
-    view, queue: queue || "?", danger: ALERT_PREVIEW || alert.level, dangerSince: alert.since, alertError: !ALERT_PREVIEW && alert.error,
+    view, queue: queue || "?", danger: ALERT_PREVIEW || alert.level, dangerSince: alert.since, alertError: !ALERT_PREVIEW && alert.error ? alert.reason : "",
     problem: queue ? "Не вдалося отримати графік" : "Вкажіть чергу в Parameter, напр. 4.2"
   };
   const family = config.widgetFamily || "medium";
