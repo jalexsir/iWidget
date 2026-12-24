@@ -266,18 +266,18 @@ function forecast(schedule, now) {
   };
 }
 
-// Заголовок: звичайний текст і відлік, який виділяється жирним.
+// Заголовок: [звичайний текст, жирний відлік, закінчення].
 function headline(view, brief = false) {
   const {event, now, midnight} = view;
-  if (!event) return view.known ? [brief ? "Без відключень" : "До кінця дня без відключень", ""] : ["Графіка ще немає", ""];
+  if (!event) return view.known ? [brief ? "Без відключень" : "До кінця дня без відключень", "", ""] : ["Графіка ще немає", "", ""];
   const left = moment => inWords(Math.max(1, Math.ceil((moment - now) / MINUTE)));
   if (event.from <= now) {
-    const what = event.state === "off" ? brief ? "Ще" : "Відключення триває, ще" : brief ? "Можливо, ще" : "Світло під питанням ще";
-    return [what, `~ ${left(event.to)}`];
+    if (brief) return [event.state === "off" ? "Ще " : "Можливо, ще ", `~ ${left(event.to)}`, ""];
+    return [event.state === "off" ? "Відключення триває (" : "Світло під питанням (", `залишилось ~ ${left(event.to)}`, ")"];
   }
   const day = event.from >= midnight ? "завтра " : "";
   const what = event.state === "off" ? brief ? "Вимкнуть" : "Наступне відключення" : brief ? "Можливо" : "Можливе відключення";
-  return [`${what} ${day}`.trim(), `~ через ${left(event.from)}`];
+  return [`${what} ${day}`, `~ через ${left(event.from)}`, ""];
 }
 
 function afterwards(view) {
@@ -411,8 +411,9 @@ async function planReminders(view, queue) {
 // ==================== 7. МАЛЮВАННЯ ====================
 
 const adaptive = (light, dark) => Color.dynamic(new Color(light), new Color(dark));
-const INK = adaptive("1C1C1E", "F2F2F7");
-const SOFT = adaptive("596072", "B8BECB");
+const INK = adaptive("181B23", "F6F7FB");
+const SOFT = adaptive("525E70", "B5BDCD");
+const RULER = new Color("8A91A0");
 const ON_BAND = new Color("2B2100");
 const ON_BAND_SOFT = ACCENT ? SOFT : new Color("5E4A00");
 const WHITE = new Color("FFFFFF");
@@ -452,13 +453,13 @@ function write(stack, text, size, color, {weight = "regular", squeeze = 0.8} = {
   return item;
 }
 
-// Рядок, вміст якого притиснуто до краю або відцентровано.
+// Рядок, вміст якого притиснуто до краю (left, right), відцентровано (center) або сам займає всю ширину (full).
 function row(stack, align, fill) {
   const line = stack.addStack();
   line.centerAlignContent();
-  if (align !== "left") line.addSpacer();
+  if (align === "right" || align === "center") line.addSpacer();
   fill(line);
-  if (align !== "right") line.addSpacer();
+  if (align === "left" || align === "center") line.addSpacer();
   return line;
 }
 
@@ -505,6 +506,11 @@ function addDayChart(stack, days, view, width) {
   const minuteOf = moment => { const [h, m] = startTime(moment).split(":"); return h * 60 + Number(m); };
 
   const picture = canvas(size.width, size.height, ctx => {
+    ctx.setFillColor(RULER);
+    for (let hour = 0; hour <= 24; hour++) {
+      const main = hour % 3 === 0;
+      ctx.fillRect(new Rect(xAt(hour * 60) - (main ? 0.5 : 0.4), rulerTop + (main ? 0 : 1), main ? 1 : 0.8, main ? 3.5 : 2));
+    }
     days.forEach(({day}, index) => {
       const top = index * rowHeight + lane;
       halfHours(day).forEach((state, i) => paintTile(ctx, xAt(i * 30) + 0.3, top, side, state));
@@ -527,16 +533,14 @@ function addDayChart(stack, days, view, width) {
       // Назва дня ліворуч, якщо не налізе на підпис першого відключення.
       if (title && free > title.length * 5.2) {
         ctx.setTextAlignedLeft();
-        ctx.drawTextInRect(title, new Rect(edge, top, width - edge, lane));
+        ctx.drawTextInRect(title, new Rect(0, top, width, lane));
       }
     });
-    ctx.setFillColor(WHITE);
     ctx.setTextAlignedCenter();
     ctx.setFont(Font.systemFont(fontSize));
-    for (let hour = 0; hour <= 24; hour++) {
-      const main = hour % 3 === 0, x = xAt(hour * 60);
-      ctx.fillRect(new Rect(x - (main ? 0.5 : 0.35), rulerTop - 1, main ? 1 : 0.7, main ? 4.5 : 2.5));
-      if (main) ctx.drawTextInRect(String(hour).padStart(2, "0"), new Rect(Math.min(Math.max(x, 8), width - 8) - 15, rulerTop + 3.5, 30, fontSize * 1.3));
+    for (let hour = 0; hour <= 24; hour += 3) {
+      const middle = Math.min(Math.max(xAt(hour * 60), 8), width - 8);
+      ctx.drawTextInRect(String(hour).padStart(2, "0"), new Rect(middle - 15, rulerTop + 3.5, 30, fontSize * 1.3));
     }
   });
   row(stack, "center", line => addPicture(line, size, picture, captions));
@@ -790,20 +794,23 @@ function writeBig(stack, text, size, danger) {
   const dark = Device.isUsingDarkAppearance(), glow = danger === "yellow" && !dark;
   const color = !danger ? INK : glow ? new Color("000000") : new Color(DANGER[danger].digits);
   const item = write(stack, text, size, color, {weight: "bold", squeeze: 0.6});
-  item.shadowColor = glow ? new Color(DANGER.yellow.digits) : adaptive("B0B0B0", "000000");
+  item.shadowColor = glow ? new Color(DANGER.yellow.digits) : Color.dynamic(new Color("000000", 0.35), new Color("000000", 0.7));
   item.shadowRadius = glow ? 2 : 3;
   item.shadowOffset = new Point(0, glow ? 0 : 2);
 }
 
 // Шапка: три колонки по два рядки.
+// Ширина напису стану з блискавкою: за нею діод стає рівно під блискавку.
+const BADGE_WIDTH = {on: 59.2, off: 62.8, maybe: 88, none: 82.5};
+
 function addBand(band, {view, queue, danger, dangerSince, alertError}, width) {
   const table = band.addStack();
-  const column = (columnWidth, align, first, second) => {
+  const column = (columnWidth, align, first, second, secondAlign = align) => {
     const cell = table.addStack();
     cell.size = new Size(columnWidth, 32);
     cell.layoutVertically();
     row(cell, align, first).size = new Size(columnWidth, 18);
-    row(cell, align, second).size = new Size(columnWidth, 14);
+    row(cell, secondAlign, second).size = new Size(columnWidth, 14);
   };
   const side = Math.floor(width * 0.3), nothing = () => {};
   const soft = (stack, text) => write(stack, text, 10, ON_BAND_SOFT, {squeeze: 0.6});
@@ -815,10 +822,12 @@ function addBand(band, {view, queue, danger, dangerSince, alertError}, width) {
     }
     if (!view || view.minutes === null) return;
     const old = view.shift && view.shift.minutes !== view.minutes ? inHours(view.shift.minutes) : "";
-    write(line, view.minutes ? `Всього:${inHours(view.minutes)}` : "Без відкл.", old ? 10 : 11, ON_BAND, {weight: "semibold", squeeze: 0.7});
+    const total = view.minutes ? `Всього:${inHours(view.minutes)}` : "Без відкл.", length = total.length + old.length;
+    const size = length >= 17 ? 9 : length >= 12 ? 10 : 11; // колонка вузька, довгий рядок пишеться дрібніше
+    write(line, total, size, ON_BAND, {weight: "semibold", squeeze: 0.75});
     if (!old) return;
     line.addSpacer(3);
-    write(line, [...old].map(c => c + "\u0336").join(""), 10, ON_BAND_SOFT, {squeeze: 0.7});
+    write(line, [...old].map(c => c + "\u0336").join(""), size, ON_BAND_SOFT, {squeeze: 0.7});
   }, line => {
     if (!view) return;
     if (view.tomorrow) soft(line, `Завтра:${inHours(minutesOff(view.tomorrow))}`);
@@ -843,10 +852,13 @@ function addBand(band, {view, queue, danger, dangerSince, alertError}, width) {
     line.addSpacer(3);
     write(line, POWER[view.state].name, 11, new Color("000000"), {weight: "semibold", squeeze: 0.7});
   } : nothing, view ? line => {
-    line.addImage(ledImage(view.state, 12)).imageSize = new Size(12, 12);
-    line.addSpacer(6);
+    const led = 12, time = 44;
+    const indent = Math.min(Math.max(0, side - BADGE_WIDTH[view.state]), side - time - led - 2);
+    if (indent > 0) line.addSpacer(indent);
+    line.addImage(ledImage(view.state, led)).imageSize = new Size(led, led);
+    line.addSpacer();
     writeChecked(line, view.checkedAt, ON_BAND_SOFT);
-  } : nothing);
+  } : nothing, "full");
 }
 
 function addProblem(stack, text, small) {
@@ -864,8 +876,10 @@ function mediumWidget(info, now) {
   widget.setPadding(0, 0, 0, 0);
   const page = widget.addStack();
   page.layoutVertically();
+  const clear = !!view && view.known && !!view.tomorrow && [view.today, view.tomorrow].every(d => d.parts.every(p => p.state === "on"));
+  const twoDays = !!view && !!view.tomorrow && !clear;
   const band = page.addStack();
-  band.setPadding(tight ? 4 : 7, 0, tight ? 1 : 3, 0);
+  band.setPadding(tight ? 4 : twoDays ? 9 : 6, 0, tight ? 1 : twoDays ? 4 : 2, 0);
   paintBackground(widget, band);
   row(band, "center", line => addBand(line, info, width));
   const body = page.addStack();
@@ -876,12 +890,11 @@ function mediumWidget(info, now) {
     return widget;
   }
 
-  const clear = view.known && view.tomorrow && [view.today, view.tomorrow].every(d => d.parts.every(p => p.state === "on"));
-  const twoDays = !!view.tomorrow && !clear;
-  const [text, countdown] = headline(view);
+  const [text, countdown, ending] = headline(view);
   row(body, "center", line => {
-    write(line, countdown ? text + " " : text, 13.5, SOFT);
+    write(line, text, 13.5, SOFT);
     if (countdown) write(line, countdown, 13.5, SOFT, {weight: "semibold"});
+    if (ending) write(line, ending, 13.5, SOFT);
   });
   body.addSpacer(twoDays ? 0 : 3);
   const bigRow = row(body, "center", line => {
@@ -893,17 +906,17 @@ function mediumWidget(info, now) {
       return;
     }
     const {from, to} = view.event, length = `(${inHours((to - from) / MINUTE)})`;
-    // Однакові колонки обабіч тримають час рівно по центру.
-    line.addStack().size = new Size(48, 0);
+    const narrow = width < 326, gap = narrow ? 4 : 8, lengthSize = (twoDays ? 13 : 15) - (narrow ? 2 : 0);
+    const side = new Size(Math.ceil(length.length * lengthSize * 0.55) + gap, 0);
+    line.addStack().size = side; // така сама порожня колонка ліворуч тримає час рівно по центру
     writeBig(line, startTime(from), bigSize, danger);
-    line.addSpacer(8);
+    line.addSpacer(gap);
     write(line, "—", 22, SOFT);
-    line.addSpacer(8);
+    line.addSpacer(gap);
     writeBig(line, endTime(to), bigSize, danger);
-    const tail = row(line, "left", cell => { cell.addSpacer(6); write(cell, length, 14, SOFT, {squeeze: 0.6}); });
-    tail.size = new Size(48, 0);
+    row(line, "left", cell => { cell.addSpacer(gap); write(cell, length, lengthSize, SOFT); }).size = side;
   });
-  if (view.event) bigRow.size = new Size(0, bigSize + 2); // цифри займають лише середину рядка, зайве місце навколо не потрібне
+  if (view.event) bigRow.size = new Size(0, bigSize + (twoDays ? 2 : 7)); // цифри займають лише середину рядка, зайве місце навколо не потрібне
   if (!twoDays && view.event && afterwards(view)) row(body, "center", line => write(line, afterwards(view), 12, SOFT));
   body.addSpacer();
 
@@ -917,7 +930,7 @@ function mediumWidget(info, now) {
   const days = twoDays ? [{day: view.today, title: "Сьогодні"}, {day: view.tomorrow, title: "Завтра"}]
     : [{day: view.today, title: clear ? "Сьогодні та завтра без відключень" : ""}];
   addDayChart(page, days, view, width);
-  page.addSpacer(4);
+  page.addSpacer(3);
   return widget;
 }
 
@@ -951,8 +964,7 @@ function smallWidget({view, queue, danger, alertError, problem}, now) {
     return widget;
   }
   body.addSpacer();
-  const [text, countdown] = headline(view, true);
-  row(body, "center", line => write(line, `${text} ${countdown}`.trim(), 12, SOFT, {squeeze: 0.6}));
+  row(body, "center", line => write(line, headline(view, true).join(""), 12, SOFT, {squeeze: 0.6}));
   if (view.event) row(body, "center", line => writeBig(line, `${startTime(view.event.from)}–${endTime(view.event.to)}`, 21, danger));
   body.addSpacer();
   addDayGrid(body, view, width - 24);
