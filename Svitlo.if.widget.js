@@ -38,12 +38,20 @@ const ALERTS_URL = "https://api.ukrainealarm.com/api/v3/alerts/" + ALERTS_REGION
 const ALERT_COLORS = {red: "FF3B30", yellow: "FFD60A"};
 // Band icon per alert level: red = white rocket on a red badge, yellow = dark drone on a yellow badge.
 const ALERT_STYLES = {
-  red: {kind: "rocket", color: "CC2B2B", caption: "Ракетна небезпека!"},
-  yellow: {kind: "drone", color: "0A0A0A", caption: "Дронова небезпека!"}
+  red: {kind: "rocket", color: "CC2B2B", caption: "Ракетна небезпека!", short: "Ракети!"},
+  yellow: {kind: "drone", color: "0A0A0A", caption: "Дронова небезпека!", short: "Дрони!"}
 };
 // Tuning switch: "red" / "yellow" draws that icon all the time; null = real behaviour (only while the API reports an alert).
 const ALERT_PREVIEW = null;
-const ALERT_REFRESH_WINDOW = 2 * 60000; // alerts: the next refresh is requested at a random moment within this window (ms)
+// With a key the next refresh is requested at a random moment inside these windows (minutes, from-to). iOS allows a widget only
+// a limited number of refreshes a day, so the short window is used only during an alert or while its state is unknown.
+const ALERT_REFRESH_ACTIVE = [2, 5];
+const ALERT_REFRESH_CALM = [10, 15];
+const ALERT_STALE_MS = 5 * 60000; // how long the last successful alert answer is trusted when a new one cannot be received
+
+// ---------- Оновлення ----------
+const REFRESH_MS = 15 * 60000; // regular refresh, aligned to the quarter hour
+const RETRY_MS = 5 * 60000; // refresh after a failure or while there is no usable schedule
 
 // ---------- Місто і джерела даних ----------
 const CITY_FULL = "Івано-Франківськ";
@@ -129,16 +137,6 @@ function clock(slot) {
 }
 
 // ---------- Дані розкладу: запит, розбір, кеш ----------
-function userError(message) {
-  const error = new Error(message);
-  error.userMessage = message;
-  return error;
-}
-
-function plain(html) {
-  return html.replace(/<[^>]*>/g, " ").replace(/&nbsp;|&#160;/g, " ").trim();
-}
-
 // The API lists only outage intervals for the queue; every other half-hour is power on.
 function parseApi(json, queue, now) {
   if (!Array.isArray(json)) throw new Error("Schedule format changed");
@@ -146,8 +144,10 @@ function parseApi(json, queue, now) {
   for (const item of json) {
     const when = apiTime(item && item.eventDate);
     if (!when || !item.queues || typeof item.queues !== "object") continue;
+    // A day without this queue (e.g. a mistyped queue number) means "no data", never "power on".
+    if (!Array.isArray(item.queues[queue])) { console.log(`Queue ${queue} is missing for ${when.date}`); continue; }
     const cells = Array(48).fill("on");
-    for (const part of item.queues[queue] || []) {
+    for (const part of item.queues[queue]) {
       const from = clockMinutes(part.from);
       let to = clockMinutes(part.to);
       if (to <= from) to = 1440;
@@ -160,14 +160,13 @@ function parseApi(json, queue, now) {
     }
     const published = apiTime(item.scheduleApprovedSince) || apiTime(item.createdAt);
     const sourceAt = published ? Math.min(now, kyivTimestamp(published.date, published.time)) : now;
-    days.push({date: when.date, cells, emergency: false, source: "official", sourceAt});
+    days.push({date: when.date, cells, sourceAt});
   }
   return {queue, days};
 }
 
 function validCache(data, group, now) {
-  return data && data.queue === group && ["official", "community"].includes(data.source)
-    && /^\d{4}-\d{2}-\d{2}$/.test(data.date) && typeof data.emergency === "boolean"
+  return data && data.queue === group && /^\d{4}-\d{2}-\d{2}$/.test(data.date)
     && Number.isFinite(Date.parse(`${data.date}T12:00:00Z`))
     && new Date(`${data.date}T12:00:00Z`).toISOString().slice(0,10) === data.date
     && Number.isFinite(data.checkedAt) && Number.isFinite(data.sourceAt)
@@ -216,19 +215,18 @@ async function getSchedule(queue, now) {
     result = parseApi(json, queue, now);
   } catch (e) {
     console.log(`Schedule source: ${e.message}`);
-    if (e.userMessage) throw e;
-    return cached ? {...cached, cached: true} : null;
+    return cached;
   }
   const checkedAt = Date.now();
   const todayDay = result.days.find(d => d.date === today);
   const tomorrowDay = result.days.find(d => d.date === shiftDate(today, 1));
   // A missing day means "not published", never "power on".
-  const base = todayDay || {date: today, cells: Array(48).fill("unknown"), emergency: false, source: "official", sourceAt: now};
+  const base = todayDay || {date: today, cells: Array(48).fill("unknown"), sourceAt: now};
   const data = {...base, queue, checkedAt};
   if (tomorrowDay) data.tomorrow = {...tomorrowDay, queue, checkedAt};
-  // Remember today's total outage hours between refreshes to detect a schedule change.
+  // Remember today's and tomorrow's schedules between refreshes to detect a change (of the total or only of the times).
   if (todayDay) {
-    const hours = todayDay.cells.filter(s => s === "off").length / 2;
+    const hours = outageHours(todayDay.cells);
     const hoursPath = fm.joinPath(fm.documentsDirectory(), `ivano-frankivsk-widget-${queue}-hours.json`);
     let track = null;
     try { if (fm.fileExists(hoursPath)) track = JSON.parse(fm.readString(hoursPath)); }
@@ -240,23 +238,28 @@ async function getSchedule(queue, now) {
     if (first) track = {date: today, hours};
     else if (track.date !== today) {
       // New day: compare with what was already published for it yesterday.
-      track = {date: today, hours: prevTomorrow && prevTomorrow.date === today ? prevTomorrow.hours : hours};
+      track = prevTomorrow && prevTomorrow.date === today ? {...prevTomorrow} : {date: today, hours};
     }
-    if (track.hours !== hours) {
+    if (scheduleChanged(track, todayDay.cells)) {
       const note = cached && cached.date === today ? outageChangeNote(cached.cells, todayDay.cells, now) : "";
-      alerts.push({title: "Графік відключень змінено", body: (note ? note + "\n" : "") + `Сьогодні було ${fmt(track.hours)}г, стало ${fmt(hours)}г без світла`});
+      const what = track.hours !== hours ? `Сьогодні було ${fmt(track.hours)}г, стало ${fmt(hours)}г без світла`
+        : `Сьогодні без світла: ${outageRanges(todayDay.cells)}`;
+      alerts.push({title: "Графік відключень змінено", body: (note ? note + "\n" : "") + what});
       track = {date: today, hours, from: track.hours, changedAt: checkedAt};
     }
-    // Tomorrow's schedule: notify when it appears or when its total changes. The first run only records a baseline.
+    track.cells = todayDay.cells;
+    // Tomorrow's schedule: notify when it appears or changes. The first run only records a baseline.
     if (tomorrowDay) {
-      const tomorrowHours = tomorrowDay.cells.filter(s => s === "off").length / 2;
+      const tomorrowHours = outageHours(tomorrowDay.cells);
       if (!first) {
         if (!prevTomorrow || prevTomorrow.date !== tomorrowDay.date)
           alerts.push({title: "⚡️ З'явився графік на завтра", body: tomorrowHours === 0 ? "Завтра без відключень 🎉" : `Завтра ${fmt(tomorrowHours)}г без світла`});
-        else if (prevTomorrow.hours !== tomorrowHours)
-          alerts.push({title: "⚡️ Графік на завтра змінено", body: `Завтра було ${fmt(prevTomorrow.hours)}г, стало ${fmt(tomorrowHours)}г без світла`});
+        else if (scheduleChanged(prevTomorrow, tomorrowDay.cells))
+          alerts.push({title: "⚡️ Графік на завтра змінено", body: prevTomorrow.hours !== tomorrowHours
+            ? `Завтра було ${fmt(prevTomorrow.hours)}г, стало ${fmt(tomorrowHours)}г без світла`
+            : `Завтра без світла: ${outageRanges(tomorrowDay.cells)}`});
       }
-      track.tomorrow = {date: tomorrowDay.date, hours: tomorrowHours};
+      track.tomorrow = {date: tomorrowDay.date, hours: tomorrowHours, cells: tomorrowDay.cells};
     } else if (prevTomorrow && prevTomorrow.date > today) track.tomorrow = prevTomorrow;
     try { fm.writeString(hoursPath, JSON.stringify(track)); }
     catch (e) { console.log(`Hours write: ${e.message}`); }
@@ -269,9 +272,23 @@ async function getSchedule(queue, now) {
   return data;
 }
 
+function outageHours(cells) {
+  return cells.filter(s => s === "off").length / 2;
+}
+
+function outageRanges(cells) {
+  return periods(cells).filter(p => p.state === "off").map(p => `${clock(p.start)}–${clock(p.end)}`).join(", ");
+}
+
+// Compares only the outages. Records saved by older versions have no cells: only their totals can be compared.
+function scheduleChanged(previous, cells) {
+  if (previous.hours !== outageHours(cells)) return true;
+  return Array.isArray(previous.cells) && outageRanges(previous.cells) !== outageRanges(cells);
+}
+
 function nextDayCells(data) {
   const day = data && data.tomorrow;
-  return day && !day.emergency && day.date === shiftDate(data.date, 1)
+  return day && day.date === shiftDate(data.date, 1)
     && Array.isArray(day.cells) && day.cells.length === 48
     && day.cells.every(s => Object.prototype.hasOwnProperty.call(COLORS,s)) ? day.cells : null;
 }
@@ -279,8 +296,7 @@ function nextDayCells(data) {
 function scheduleQuality(data) {
   if (!nextDayCells(data)) return data;
   const day = data.tomorrow;
-  return {...data, cached:!!(data.cached || day.cached),
-    sourceAt:Math.min(data.sourceAt,day.sourceAt), checkedAt:Math.min(data.checkedAt,day.checkedAt)};
+  return {...data, sourceAt:Math.min(data.sourceAt,day.sourceAt), checkedAt:Math.min(data.checkedAt,day.checkedAt)};
 }
 
 
@@ -289,23 +305,32 @@ function scheduleQuality(data) {
 // - Only alerts of type "AIR" count. No AIR alert (e.g. "activeAlerts": []) = no alarm.
 // - An AIR alert is checked by its level: Yellow -> drone danger, Red -> missile danger; both at once -> missile (red wins).
 // - "since" is the createdAt time of the alert level that is shown ("Оголошено 17:43").
-// - The last successful answer is stored on disk. It is reused ONLY after an HTTP 429 (or while waiting out the
-//   1-request-per-minute limit) and only if it reported an alarm and is not older than ALERT_STALE_MS (5 minutes).
-//   Any other failure (other HTTP code, network error) or an older record means: no alarm. A later Red replaces an earlier Yellow.
+// - The last successful answer is stored on disk and trusted for ALERT_STALE_MS (5 minutes) whenever a new one cannot be
+//   received (429, the 1-request-per-minute limit, another HTTP code, a network error), so one lost request does not hide an alarm.
+//   After that the state is unknown: error is true and the widget says so instead of silently showing "no alarm".
+// - A rejected key (401/403) is reported as an error at once.
 // - The API allows 1 request per minute; a 429 says how long to wait, and the widget asks iOS to refresh then.
-// Returns {level: "red" | "yellow" | null, since: ISO string | "", retryAt: ms | 0, error: false}.
+// Returns {level: "red" | "yellow" | null, since: ISO string | "", retryAt: ms | 0, error: boolean, denied: boolean}.
 async function fetchAlertLevel(now = Date.now(), apiKey = ALERTS_API_KEY) {
-  if (!apiKey) return {level: null, since: "", retryAt: 0, error: false};
+  if (!apiKey) return {level: null, since: "", retryAt: 0, error: false, denied: false};
   const fm = FileManager.local();
   const path = fm.joinPath(fm.documentsDirectory(), `ukrainealarm-${ALERTS_REGION_ID}.json`);
-  let state = {level: null, since: "", okAt: 0, nextAllowedAt: 0, lastRequestAt: 0};
-  try { if (fm.fileExists(path)) state = {...state, ...JSON.parse(fm.readString(path))}; } catch (e) {}
+  let state = {level: null, since: "", okAt: 0, nextAllowedAt: 0, lastRequestAt: 0, denied: false};
+  const load = () => { try { if (fm.fileExists(path)) state = {...state, ...JSON.parse(fm.readString(path))}; } catch (e) {} };
   const save = () => { try { fm.writeString(path, JSON.stringify(state)); } catch (e) {} };
-  const ALERT_STALE_MS = 5 * 60000;
-  // Last known alarm, only while it is fresh enough; otherwise "no alarm".
+  load();
+  // Last known state while it is fresh enough; otherwise "unknown".
   const last = (retryAt = 0) => {
-    const fresh = state.level && state.okAt && now - state.okAt <= ALERT_STALE_MS;
-    return {level: fresh ? state.level : null, since: fresh ? state.since || "" : "", retryAt, error: false};
+    const fresh = state.okAt && now - state.okAt <= ALERT_STALE_MS;
+    const level = fresh ? state.level : null;
+    return {level, since: level ? state.since || "" : "", retryAt, error: !fresh || !!state.denied, denied: !!state.denied};
+  };
+  // A failed request: another widget may have received a good answer meanwhile, so its saved state is read first.
+  const failed = (changes = {}) => {
+    load();
+    state = {...state, lastRequestAt: now, ...changes};
+    save();
+    return last(Math.max(state.nextAllowedAt || 0, now + 60000));
   };
   const waitUntil = Math.max(state.nextAllowedAt || 0, (state.lastRequestAt || 0) + 60000);
   if (now < waitUntil) return last(waitUntil + 1000);
@@ -318,23 +343,23 @@ async function fetchAlertLevel(now = Date.now(), apiKey = ALERTS_API_KEY) {
     const code = request.response && request.response.statusCode;
     if (code === 429) {
       const seconds = parseInt((String(text).match(/(\d+)\s*second/i) || [])[1], 10);
-      state.nextAllowedAt = now + ((Number.isFinite(seconds) ? seconds : 60) + 2) * 1000;
-      save();
-      console.log(`Alerts: 429, next request after ${new Date(state.nextAllowedAt).toISOString()}`);
-      return last(state.nextAllowedAt);
+      const nextAllowedAt = now + ((Number.isFinite(seconds) ? seconds : 60) + 2) * 1000;
+      console.log(`Alerts: 429, next request after ${new Date(nextAllowedAt).toISOString()}`);
+      return failed({nextAllowedAt});
     }
     console.log(`Alerts: region ${ALERTS_REGION_ID}, HTTP ${code}, ${String(text).replace(/\s+/g, " ").slice(0, 400)}`);
-    if (code !== 200) { save(); console.log(`Alerts: HTTP ${code}, treating as no alarm`); return {level: null, since: "", retryAt: 0, error: false}; }
+    if (code !== 200) return failed({denied: code === 401 || code === 403});
     const json = JSON.parse(text);
-    if (!json || typeof json !== "object") { save(); return {level: null, since: "", retryAt: 0, error: false}; }
+    if (!json || typeof json !== "object") return failed();
     // Collect every AIR alert with its levels: [{level, createdAt}].
     const found = [];
     (Array.isArray(json) ? json : [json]).forEach(region => (region && region.activeAlerts || []).forEach(alert => {
       if (!alert || !/^air$/i.test(String(alert.type || ""))) return;
       const levels = Array.isArray(alert.activeAlertLevels) ? alert.activeAlertLevels : [];
-      // An AIR alert without level information is treated as red.
-      if (!levels.length) found.push({level: "red", createdAt: alert.lastUpdate || ""});
-      levels.forEach(l => found.push({level: String(l && l.alertLevel || "").toLowerCase(), createdAt: (l && l.createdAt) || alert.lastUpdate || ""}));
+      const known = levels.map(l => ({level: String(l && l.alertLevel || "").trim().toLowerCase(), createdAt: (l && l.createdAt) || alert.lastUpdate || ""}))
+        .filter(l => l.level === "red" || l.level === "yellow");
+      // An AIR alert without a level, or with a level this widget does not know, is treated as red.
+      found.push(...(known.length ? known : [{level: "red", createdAt: alert.lastUpdate || ""}]));
     }));
     console.log(`Alerts: ${JSON.stringify(found)}`);
     const level = found.some(f => f.level === "red") ? "red" : found.some(f => f.level === "yellow") ? "yellow" : null;
@@ -344,9 +369,10 @@ async function fetchAlertLevel(now = Date.now(), apiKey = ALERTS_API_KEY) {
     state.since = level && times.length ? new Date(Math.min(...times)).toISOString() : "";
     state.okAt = now;
     state.nextAllowedAt = 0;
+    state.denied = false;
     save();
-    return {level: state.level, since: state.since, retryAt: 0, error: false};
-  } catch (e) { console.log(`Alerts: ${e.message}`); save(); return {level: null, since: "", retryAt: 0, error: false}; }
+    return last();
+  } catch (e) { console.log(`Alerts: ${e.message}`); return failed(); }
 }
 
 // ---------- Сповіщення ----------
@@ -505,17 +531,11 @@ function timeMarkerX(time) {
   return timelineX((hour + minute / 60) / 24);
 }
 
+// Every widget size refreshes each quarter hour: that covers all half-hour state changes and midnight, keeps the countdown and the
+// time marker current, and picks up a changed schedule. Without a usable schedule the next attempt comes sooner.
 function nextRefreshAt(data, now) {
-  const current = kyivParts(now);
-  const midnight = kyivTimestamp(shiftDate(current.date, 1), "00:00");
-  if (!data || data.date !== current.date || data.emergency) return midnight;
-  // Walk real half-hour boundaries so the refresh also follows clock changes in Kyiv.
-  const halfHour = 30 * 60000;
-  const state = data.cells[current.slot];
-  for (let boundary = (Math.floor(now / halfHour) + 1) * halfHour; boundary < midnight; boundary += halfHour) {
-    if (data.cells[kyivParts(boundary).slot] !== state) return boundary;
-  }
-  return midnight;
+  if (!data || data.date !== kyivParts(now).date) return now + RETRY_MS;
+  return (Math.floor(now / REFRESH_MS) + 1) * REFRESH_MS;
 }
 
 function lockScreenSchedule(cells, time, tomorrow = null) {
@@ -734,23 +754,8 @@ function timeline(cells, headroom = 0, options = {}) {
   return ctx.getImage();
 }
 
-function timelineRuler() {
-  const ctx = new DrawContext();
-  ctx.size = new Size(600, 10);
-  ctx.opaque = false;
-  ctx.respectScreenScale = true;
-  ctx.setFillColor(new Color(RULER_COLOR));
-  for (let hour = 0; hour <= 24; hour++) {
-    const x = timelineX(hour / 24);
-    // Every 3 hours: the regular tick under a number; the other hours get a thinner, shorter tick without a number.
-    if (hour % 3 === 0) ctx.fillRect(new Rect(x - 1, 0, 2, 7));
-    else ctx.fillRect(new Rect(x - 0.75, 2, 1.5, 3));
-  }
-  return ctx.getImage();
-}
-
-function timelineGraphic(cells, time, title = "") {
-  return timeline(cells, MARKER_HEADROOM, {title, ticks: true, ruler: true});
+function timelineGraphic(cells) {
+  return timeline(cells, MARKER_HEADROOM, {ticks: true, ruler: true});
 }
 
 function timelineMarker(graphic, time, color = MARKER.color) {
@@ -1105,7 +1110,7 @@ function addLockScreenTime(container, time, ink) {
   text.centerAlignText();
 }
 
-function addLockScreenSchedule(widget, data, p, checked, ink, now) {
+function addLockScreenSchedule(widget, data, p, alertText, ink, now) {
   const model = lockScreenSchedule(data.cells, p.time, nextDayCells(data));
   const clearToday = scheduleView(data.cells, p.slot).clearToday;
   const target = clearToday ? null : lockScreenTarget(data, now);
@@ -1145,7 +1150,7 @@ function addLockScreenSchedule(widget, data, p, checked, ink, now) {
   } else {
     addText(event, "Час невідомий", 12, ink);
   }
-  const notices = checked.split(" · ").slice(1);
+  const notices = alertText ? [alertText] : [];
   if (!symbol && target) notices.unshift(target.state === "on" ? "Заживлення" : "Відключення");
   if (target && !endTime) notices.push("кінець невідомий");
   event.size = new Size(width, notices.length && !clearToday ? 22 : 26);
@@ -1165,7 +1170,7 @@ function addLockScreenSchedule(widget, data, p, checked, ink, now) {
   });
 }
 
-function makeLockScreenWidget(data, group, now, error, family) {
+function makeLockScreenWidget(data, group, now, error, family, settings = {}) {
   if (data) data = scheduleQuality(data);
   const widget = new ListWidget();
   const ink = new Color("FFFFFF");
@@ -1173,12 +1178,15 @@ function makeLockScreenWidget(data, group, now, error, family) {
   widget.url = `scriptable:///run?scriptName=${encodeURIComponent(Script.name())}`;
   const p = kyivParts(now);
   const usable = data && data.date === p.date && !error;
-  const state = usable && !data.emergency ? data.cells[p.slot] : "unknown";
+  const alert = ALERT_STYLES[settings.alertLevel];
+  const alertText = alert ? alert.caption : settings.alertError ? "Помилка Alert" : "";
+  const alertShort = alert ? alert.short : settings.alertError ? "Alert: ?" : "";
+  const state = usable ? data.cells[p.slot] : "unknown";
   const names = {on:"Є світло", off:"Відсутнє", possible:"Зараз буде", unknown:"Немає даних"};
-  const status = error ? (error.includes("групу") ? "Перевірте групу" : "Немає даних") : !usable ? "Немає графіка" : data.emergency ? "Аварійні відключення" : names[state];
-  let detail = error || (!usable ? "Оновіть у Scriptable" : data.emergency ? "Час заживлення невідомий" : "Далі немає даних");
+  const status = error ? (/черг/i.test(error) ? "Вкажіть чергу" : "Немає даних") : !usable ? "Немає графіка" : names[state];
+  let detail = error || (!usable ? "Оновіть у Scriptable" : "Далі немає даних");
   let nextTime = "";
-  if (usable && !data.emergency && state !== "unknown") {
+  if (usable && state !== "unknown") {
     const next = lockScreenSchedule(data.cells, p.time, nextDayCells(data)).next;
     if (next) {
       nextTime = clock(next.start / 30 % 48) + (next.start >= 1440 ? " завтра" : "");
@@ -1188,31 +1196,29 @@ function makeLockScreenWidget(data, group, now, error, family) {
   const checked = usable ? `↻ ${kyivParts(data.checkedAt).time}` : "";
   if (family === "accessoryInline") {
     // Inline accessories accept a single text element; keep all essential meaning in it.
-    addText(widget, `${group} · ${status}${nextTime ? ` · зміна ${nextTime}` : ""}`, 12, ink);
+    addText(widget, `${alertShort ? alertShort + " · " : ""}${group} · ${status}${nextTime ? ` · зміна ${nextTime}` : ""}`, 12, ink);
     return widget;
   }
   widget.setPadding(2, 3, 2, 3);
   if (family === "accessoryCircular") {
     widget.addAccessoryWidgetBackground = true;
-    const shortStatus = state === "possible" && usable && !data.emergency ? "Можливо" : status;
+    const shortStatus = state === "possible" && usable ? "Можливо" : status;
     const line = (text, size, bold = false) => addText(widget, text, size, ink, bold).centerAlignText();
     widget.addSpacer();
     line(shortStatus, 9, true);
     line(nextTime ? nextTime.includes("завтра") ? "Завтра о" : "Зміна о" : "Графік", 8);
     line(nextTime.replace(" завтра", "") || "—", 14, true);
-    line(`черга ${group}`, 8);
+    line(alertShort || `черга ${group}`, 8, !!alert);
     widget.addSpacer();
     return widget;
   }
-  if (usable && !data.emergency) {
+  if (usable) {
     // Move 3pt from bottom padding to the pre-strip gap, preserving the time row's position.
     widget.setPadding(2, 3, 7, 3);
-    // The six-hour window advances on the hour even when the scheduled state is unchanged.
-    widget.refreshAfterDate = new Date(Math.min(widget.refreshAfterDate.getTime(), (Math.floor(now / 3600000) + 1) * 3600000));
-    addLockScreenSchedule(widget, data, p, checked, ink, now);
+    addLockScreenSchedule(widget, data, p, alertText, ink, now);
     return widget;
   }
-  addText(widget, CITY_SHORT, 10, ink);
+  addText(widget, alertText || CITY_SHORT, 10, ink, !!alert);
   addText(widget, status, 13, ink, true);
   addText(widget, detail, 10, ink);
   if (checked) addText(widget, checked, 9, ink);
@@ -1249,7 +1255,7 @@ function addDivider(parent) {
 
 function makeWidget(data, group, now, error = "", settings = {}) {
   if (["accessoryRectangular", "accessoryInline", "accessoryCircular"].includes(config.widgetFamily)) {
-    return makeLockScreenWidget(data, group, now, error, config.widgetFamily);
+    return makeLockScreenWidget(data, group, now, error, config.widgetFamily, settings);
   }
   if (data) data = scheduleQuality(data);
   const host = new ListWidget();
@@ -1295,17 +1301,20 @@ function makeWidget(data, group, now, error = "", settings = {}) {
   host.url = `scriptable:///run?scriptName=${encodeURIComponent(Script.name())}`;
   const p = kyivParts(now);
   const usable = data && data.date === p.date && !error;
-  const nextCells = usable && !data.emergency ? nextDayCells(data) : null;
-  const view = usable && !data.emergency ? eventView(data.cells, p.slot, nextCells, Number(p.time.slice(0, 2)) * 60 + Number(p.time.slice(3))) : null;
+  const nextCells = usable ? nextDayCells(data) : null;
+  const view = usable ? eventView(data.cells, p.slot, nextCells, Number(p.time.slice(0, 2)) * 60 + Number(p.time.slice(3))) : null;
   // Today and tomorrow both without outages: one timeline with a common title instead of two.
   const bothClear = !!(view && !small && nextCells && !data.cells.includes("off") && !data.cells.includes("unknown") && !nextCells.includes("off"));
   const showTomorrow = view && !small && nextCells && !bothClear;
-  // Refresh at least hourly so a changed outage schedule (and the hours total) is picked up.
-  if (view && !small) {
-    const nextQuarter = (Math.floor(now / 900000) + 1) * 900000;
-    host.refreshAfterDate = new Date(Math.min(host.refreshAfterDate.getTime(), nextQuarter));
-  }
   const statusColor = view?.state === "on" ? green : view?.state === "off" ? red : amber;
+  const smallAlert = ALERT_STYLES[settings.alertLevel];
+  // The small widget has no band: the alert takes the place of the city line.
+  const addSmallPlace = container => {
+    const place = `${settings.alertError ? "Помилка Alert" : CITY_SHORT} · ${group}`;
+    const alertColor = settings.alertLevel === "red" ? new Color(ALERT_COLORS.red) : amber;
+    const text = smallAlert ? addCenteredText(container, smallAlert.caption, 13, alertColor, true) : addCenteredText(container, place, 13, muted);
+    text.minimumScaleFactor = 0.65;
+  };
   if (small && view) {
     widget.setPadding(0, 0, 0, 0);
     const dial = widget.addStack();
@@ -1336,7 +1345,7 @@ function makeWidget(data, group, now, error = "", settings = {}) {
     }
     addCenteredText(content, value, fontSize, ink, true).minimumScaleFactor = 0.55;
     content.addSpacer(2);
-    addCenteredText(content, `${CITY_SHORT} · ${group}`, 13, muted);
+    addSmallPlace(content);
     content.addSpacer(2);
     const checked = content.addStack();
     checked.addSpacer();
@@ -1350,11 +1359,13 @@ function makeWidget(data, group, now, error = "", settings = {}) {
   // Padding lives on the sections (Notes-style layout); only the small widget pads the whole surface.
   widget.setPadding(small ? 12 : 0, small ? 13 : 0, small ? 12 : 0, small ? 13 : 0);
   // Total hours without power for the day, recomputed from the schedule on every render.
-  const offHours = view ? data.cells.filter(s => s === "off").length / 2 : null;
+  // null without a published schedule: "no data" must not read as "no outages".
+  const offHours = view && data.cells.some(s => s !== "unknown") ? outageHours(data.cells) : null;
   const formatHours = n => String(n).replace(".", ",");
   // If the schedule changed during the day, show the previous total struck through next to the new one.
   const strike = s => Array.from(s).map(c => c + "̶").join("");
-  const change = view && data.hoursChange && data.hoursChange.from !== offHours ? data.hoursChange : null;
+  // When only the times moved, the total is the same and just "Змінено 10:10" is shown.
+  const change = offHours !== null && data.hoursChange ? data.hoursChange : null;
   // Equal side columns keep the city and queue centered between the left text and the right badge.
   // 30% per side leaves about 120 pt in the middle, enough for the full city name at 14 pt.
   const sideWidth = Math.round((surfaceWidth - SIDE_PADDING * 2) * 0.30);
@@ -1383,10 +1394,7 @@ function makeWidget(data, group, now, error = "", settings = {}) {
   }
   const header = (band || widget).addStack();
   if (small) {
-    header.topAlignContent();
-    addText(header, `${CITY_SHORT} · ${group}`, 12, ink, true);
-    header.addSpacer();
-    if (view) addPowerBadge(header, view.state, statusColor);
+    addSmallPlace(header); // only reached without a usable schedule: the dial layout has already returned
   } else {
     // Content of the four band cells, written once so both band layouts (normal / alert) share it.
     const fillLeftTop = left => {
@@ -1404,7 +1412,7 @@ function makeWidget(data, group, now, error = "", settings = {}) {
         // Under an hour is shown in minutes.
         const totalText = h => h > 0 && h < 1 ? `${Math.round(h * 60)}хв` : `${formatHours(h)}г`;
         const currentText = noOutages ? "Без відкл." : totalText(offHours);
-        const oldText = change ? totalText(change.from) : "";
+        const oldText = change && change.from !== offHours ? totalText(change.from) : "";
         // The left column is narrow: a long line ("Всього:12,5г 9,5г") gets a smaller font instead of squeezing the current total.
         const chars = (noOutages ? 0 : 7) + currentText.length + oldText.length;
         const size = chars >= 17 ? 9 : chars >= 12 ? 10 : 11;
@@ -1415,7 +1423,7 @@ function makeWidget(data, group, now, error = "", settings = {}) {
         totals.centerAlignContent();
         // Current total first (shrunk only as a last resort); the struck-through previous total follows it.
         addText(totals, currentText, size, onBand.ink, true).minimumScaleFactor = 0.75;
-        if (change) addText(totals, strike(oldText), size, bandMuted).minimumScaleFactor = 0.7;
+        if (oldText) addText(totals, strike(oldText), size, bandMuted).minimumScaleFactor = 0.7;
       }
       left.addSpacer();
     };
@@ -1427,11 +1435,11 @@ function makeWidget(data, group, now, error = "", settings = {}) {
     const fillLeftBottom = metaLeft => {
       if (nextCells) {
         // Tomorrow's schedule is published: show its total outage time (same style as "Без змін") instead of the change note.
-        const tomorrowHours = nextCells.filter(s => s === "off").length / 2;
+        const tomorrowHours = outageHours(nextCells);
         const tomorrowText = tomorrowHours > 0 && tomorrowHours < 1 ? `${Math.round(tomorrowHours * 60)}хв` : `${formatHours(tomorrowHours)}г`;
         addText(metaLeft, `Завтра:${tomorrowText}`, 10, bandMuted).minimumScaleFactor = 0.6;
       } else if (change) addText(metaLeft, `Змінено ${kyivParts(change.at).time}`, 10, bandMuted).minimumScaleFactor = 0.6;
-      else if (view) addText(metaLeft, "Без змін", 10, bandMuted).minimumScaleFactor = 0.6;
+      else if (offHours !== null) addText(metaLeft, "Без змін", 10, bandMuted).minimumScaleFactor = 0.6;
       metaLeft.addSpacer();
     };
     const fillRightBottom = metaRight => {
@@ -1456,7 +1464,7 @@ function makeWidget(data, group, now, error = "", settings = {}) {
       const BAND_HEIGHT = 32, ROCKET_MARGIN = 2;
       header.size = new Size(0, BAND_HEIGHT);
       header.centerAlignContent();
-      const makeColumn = fillTop => {
+      const makeColumn = () => {
         const column = header.addStack();
         column.size = new Size(sideWidth, BAND_HEIGHT);
         column.layoutVertically();
@@ -1534,165 +1542,150 @@ function makeWidget(data, group, now, error = "", settings = {}) {
     if (!small) body.addSpacer(8);
     return host;
   }
-  const notices = [];
-  if (data.emergency) {
-    body.addSpacer();
-    const message = addText(body, "Аварійні відключення", small ? 16 : 20, red, true);
-    if (small) message.lineLimit = 2;
-    body.addSpacer(5);
-    const detail = addText(body, "Час заживлення невідомий", small ? 11 : 12, muted);
-    if (small) detail.lineLimit = 2;
-    body.addSpacer();
-  } else {
-    // The headline is drawn larger (13.5pt). A fixed row height made iOS shrink the text back, so the row grows naturally;
-    // the gap above it is 2pt smaller (see below), so the main time and everything under it stay where they were.
-    const title = body.addStack();
-    title.addSpacer();
-    // The countdown ("~ через 5г 34хв") is bold; the rest of the headline stays regular.
-    const headline = clearMessage && view.headline === "До кінця дня" ? "До кінця дня без відключень" : view.headline;
-    headline.split(/(~ через (?:\d+г ?)?(?:\d+хв)?|залишилось ~ (?:\d+г ?)?(?:\d+хв)?)/).filter(Boolean).forEach(part =>
-      addText(title, part, 13.5, muted, part.startsWith("~ через ") || part.startsWith("залишилось ~ ")));
-    title.addSpacer();
-    body.addSpacer((clearMessage ? 5 : 3) - HEADLINE_DROP); // gap between the headline and the big time (smaller by the same amount the headline moved down)
-    const main = body.addStack();
-    main.centerAlignContent();
-    const timeSize = showTomorrow ? compact ? 26 : 30 : compact ? 30 : 36;
-    // The digits are drawn 2pt larger than before, but the row keeps the height of the old size, so nothing around it moves
-    // (the glyphs only use the middle of the line box, the extra size stays inside it).
-    const timeFont = TIME_FONT_SIZE; // the same size in every layout (one or two timelines, alert or not)
-    main.size = new Size(0, Math.ceil(timeSize * 1.22));
-    main.centerAlignContent();
-    main.addSpacer();
-    const hasRange = /^\d{2}:\d{2}$/.test(view.value) && /^\d{2}:\d{2}$/.test(view.detail);
-    // Length of this outage in parentheses after the time range, e.g. "(3,5г)". An equal invisible pad on the left
-    // keeps the time range itself centered.
-    const lengthText = hasRange && view.minutes > 0 ? `(${formatOutageLength(view.minutes)})` : "";
-    const lengthSize = Math.round(timeSize * 0.42);
-    const lengthPad = Math.ceil(lengthText.length * lengthSize * 0.55) + timeGap;
-    if (lengthText) main.addSpacer(lengthPad);
-    // Yellow alert: black digits with a yellow outline (a tight zero-offset shadow, Scriptable text has no real stroke).
-    // Other states are unchanged: red alert = red digits, no alert = normal ink.
-    const isYellow = settings.alertLevel === "yellow";
-    // Dark appearance + yellow alert: plain yellow digits with the usual shadow (no outline). Light appearance keeps the black digits with a yellow outline.
-    const yellowOutline = isYellow && !darkNow;
-    const timeInk = isYellow ? new Color(darkNow ? ALERT_COLORS.yellow : "000000")
-      : ALERT_COLORS[settings.alertLevel] ? Color.dynamic(new Color(ALERT_COLORS[settings.alertLevel]), new Color(ALERT_COLORS[settings.alertLevel])) : ink;
-    // Same soft shadow in every state (no alert / red / yellow): only the text color differs (yellow also gets the outline).
-    const outline = text => {
-      if (yellowOutline) {
-        text.shadowColor = new Color(ALERT_COLORS.yellow);
-        text.shadowRadius = 2;
-        text.shadowOffset = new Point(0, 0);
-      } else {
-        text.shadowColor = Color.dynamic(new Color("000000", 0.35), new Color("000000", 0.7));
-        text.shadowRadius = 3;
-        text.shadowOffset = new Point(0, 2);
-      }
-      return text;
-    };
-    if (clearMessage) {
-      // No outages until the end of the day: instead of the big text, a random "vyshyvanka" ornament made of the same
-      // pixel tiles as the timeline (drawn white, tinted: white in the dark theme, dark gray in the light one).
-      const pitch = (surfaceWidth - SIDE_PADDING * 2) * ((timelineX(1) - timelineX(0)) / 48) / 600;
-      const ornamentImage = embroideryImage(pitch);
-      const ornament = main.addImage(ornamentImage);
-      ornament.imageSize = new Size(ornamentImage.size.width, ornamentImage.size.height);
-      ornament.tintColor = themeColor("3A3F4B", "FFFFFF");
-    } else outline(addText(main, view.value, /^\d{2}:\d{2}$/.test(view.value) ? timeFont : 22, timeInk, true, true));
-    if (/^\d{2}:\d{2}$/.test(view.detail)) {
-      main.addSpacer(timeGap);
-      addText(main, "—", 22, muted);
-      main.addSpacer(timeGap);
-      outline(addText(main, view.detail, timeFont, timeInk, true, true));
-    }
-    if (lengthText) {
-      // The length sits in a column of exactly the same width as the pad on the left, so the time range is centered precisely.
-      const lengthColumn = main.addStack();
-      lengthColumn.size = new Size(lengthPad, Math.ceil(timeSize * 1.22));
-      lengthColumn.centerAlignContent();
-      lengthColumn.addSpacer(timeGap);
-      addText(lengthColumn, lengthText, lengthSize, muted);
-      lengthColumn.addSpacer();
-    }
-    main.addSpacer();
-    const subtitle = view.following || (/^\d{2}:\d{2}$/.test(view.detail) ? "" : view.detail);
-    if (subtitle && !showTomorrow) {
-      body.addSpacer(3);
-      const following = body.addStack();
-      following.addSpacer();
-      addText(following, subtitle, 12, muted);
-      following.addSpacer();
-    }
-    // Small fixed gap below instead of a flexible one: pushes the time block down toward the divider line.
-    body.addSpacer(); // free space goes below the middle block, above the divider
-  }
-  if (notices.length) addText(body, notices.join(" · "), 10, amber).lineLimit = 2;
-  if (!view && !small) addCheckedTime(body, data.checkedAt, muted);
-  if (view) {
-    // Second "note": the timeline, separated from the first by a hairline.
-    addDivider(widget);
-    const chartSection = widget.addStack();
-    chartSection.layoutVertically();
-    chartSection.setPadding(2, SIDE_PADDING, showTomorrow ? 5 : 6, SIDE_PADDING); // bottom padding keeps the hour numbers off the widget edge
-    // With tomorrow's chart below, the ruler is drawn once under the second bar, so today's graphic has no ruler.
-    const graphic = showTomorrow
-      ? timeline(data.cells, MARKER_HEADROOM, {title: "Сьогодні"})
-      : timelineGraphic(data.cells, p.time);
-    const displayWidth = surfaceWidth - SIDE_PADDING * 2;
-    const addChartFrame = image => {
-      const frame = chartSection.addStack();
-      frame.size = new Size(displayWidth, displayWidth * image.size.height / image.size.width);
-      frame.setPadding(0, 0, 0, 0);
-      frame.backgroundImage = image;
-      return frame;
-    };
-    // Match both native frames so Scriptable scales the bars the same way.
-    // The red marker is drawn into the bar image itself; only the outage labels sit on a separate tinted layer.
-    const markerCtx = new DrawContext();
-    markerCtx.size = new Size(600, 600 * graphic.size.height / graphic.size.width);
-    markerCtx.opaque = false;
-    markerCtx.respectScreenScale = true;
-    markerCtx.drawImageInRect(graphic, new Rect(0, 0, markerCtx.size.width, markerCtx.size.height));
-    // The marker follows the current state: green while the power is on, red while it is off.
-    const markerColor = {on: "34D058", off: MARKER.color, possible: "FFB020", unknown: "8E8E93"}[view.state] || MARKER.color;
-    markerCtx.drawImageInRect(timelineMarker(graphic, p.time, markerColor), new Rect(0, 0, markerCtx.size.width, markerCtx.size.height));
-    let chart;
-    if (showTomorrow) {
-      // Both bars (and the ruler) are drawn into ONE image with one labels layer, so they are scaled identically.
-      const nextGraphic = timeline(nextCells, PLAIN_HEADROOM, {title: "Завтра", ticks: true, ruler: true});
-      const h1 = 600 * graphic.size.height / graphic.size.width, h2 = 600 * nextGraphic.size.height / nextGraphic.size.width;
-      const combo = new DrawContext();
-      combo.size = new Size(600, h1 + h2);
-      combo.opaque = false;
-      combo.respectScreenScale = true;
-      combo.drawImageInRect(markerCtx.getImage(), new Rect(0, 0, 600, h1));
-      combo.drawImageInRect(nextGraphic, new Rect(0, h1, 600, h2));
-      chart = addChartFrame(combo.getImage());
-      const scale = displayWidth / 600;
-      const labels = new DrawContext();
-      labels.size = new Size(displayWidth, chart.size.height);
-      labels.opaque = false;
-      labels.respectScreenScale = true;
-      drawChartLabels(labels, data.cells, MARKER_HEADROOM, scale, "Сьогодні", 0);
-      drawChartLabels(labels, nextCells, PLAIN_HEADROOM, scale, "Завтра", h1 * chart.size.height / (h1 + h2));
-      addTintedLayer(chart, labels.getImage(), muted);
+  // The headline is drawn larger (13.5pt). A fixed row height made iOS shrink the text back, so the row grows naturally;
+  // the gap above it is 2pt smaller (see below), so the main time and everything under it stay where they were.
+  const title = body.addStack();
+  title.addSpacer();
+  // The countdown ("~ через 5г 34хв") is bold; the rest of the headline stays regular.
+  const headline = clearMessage && view.headline === "До кінця дня" ? "До кінця дня без відключень" : view.headline;
+  headline.split(/(~ через (?:\d+г ?)?(?:\d+хв)?|залишилось ~ (?:\d+г ?)?(?:\d+хв)?)/).filter(Boolean).forEach(part =>
+    addText(title, part, 13.5, muted, part.startsWith("~ через ") || part.startsWith("залишилось ~ ")));
+  title.addSpacer();
+  body.addSpacer((clearMessage ? 5 : 3) - HEADLINE_DROP); // gap between the headline and the big time (smaller by the same amount the headline moved down)
+  const main = body.addStack();
+  main.centerAlignContent();
+  const timeSize = showTomorrow ? compact ? 26 : 30 : compact ? 30 : 36;
+  // The digits are drawn 2pt larger than before, but the row keeps the height of the old size, so nothing around it moves
+  // (the glyphs only use the middle of the line box, the extra size stays inside it).
+  const timeFont = TIME_FONT_SIZE; // the same size in every layout (one or two timelines, alert or not)
+  main.size = new Size(0, Math.ceil(timeSize * 1.22));
+  main.centerAlignContent();
+  main.addSpacer();
+  const hasRange = /^\d{2}:\d{2}$/.test(view.value) && /^\d{2}:\d{2}$/.test(view.detail);
+  // Length of this outage in parentheses after the time range, e.g. "(3,5г)". An equal invisible pad on the left
+  // keeps the time range itself centered.
+  const lengthText = hasRange && view.minutes > 0 ? `(${formatOutageLength(view.minutes)})` : "";
+  const lengthSize = Math.round(timeSize * 0.42);
+  const lengthPad = Math.ceil(lengthText.length * lengthSize * 0.55) + timeGap;
+  if (lengthText) main.addSpacer(lengthPad);
+  // Yellow alert: black digits with a yellow outline (a tight zero-offset shadow, Scriptable text has no real stroke).
+  // Other states are unchanged: red alert = red digits, no alert = normal ink.
+  const isYellow = settings.alertLevel === "yellow";
+  // Dark appearance + yellow alert: plain yellow digits with the usual shadow (no outline). Light appearance keeps the black digits with a yellow outline.
+  const yellowOutline = isYellow && !darkNow;
+  const timeInk = isYellow ? new Color(darkNow ? ALERT_COLORS.yellow : "000000")
+    : ALERT_COLORS[settings.alertLevel] ? Color.dynamic(new Color(ALERT_COLORS[settings.alertLevel]), new Color(ALERT_COLORS[settings.alertLevel])) : ink;
+  // Same soft shadow in every state (no alert / red / yellow): only the text color differs (yellow also gets the outline).
+  const outline = text => {
+    if (yellowOutline) {
+      text.shadowColor = new Color(ALERT_COLORS.yellow);
+      text.shadowRadius = 2;
+      text.shadowOffset = new Point(0, 0);
     } else {
-      chart = addChartFrame(markerCtx.getImage());
-      addLabelsLayer(chart, graphic, data.cells, MARKER_HEADROOM, muted, bothClear ? "Сьогодні та завтра без відключень" : "");
+      text.shadowColor = Color.dynamic(new Color("000000", 0.35), new Color("000000", 0.7));
+      text.shadowRadius = 3;
+      text.shadowOffset = new Point(0, 2);
     }
-    const axisFont = showTomorrow ? 12 : 11; // a bit smaller when there is only one timeline
-    const digitLabels = ["00:00", "03:00", "06:00", "09:00", "12:00", "15:00", "18:00", "21:00", "24:00"].map((time, i) => {
-      let label = showTomorrow ? time.slice(0, 2) : displayTimes(time).replace(/[:.][0٠۰]{2}(?![0-9٠-٩۰-۹])/u, "");
-      if (i === 8 && /^\p{Number}+$/u.test(label)) label = "24";
-      return label.match(/\p{Number}+/u)?.[0] || label;
-    });
-    const digits = chartSection.addStack();
-    digits.size = new Size(displayWidth, Math.round(axisFont * 1.25));
-    digits.setPadding(0, 0, 0, 0);
-    addTintedLayer(digits, axisDigitsLayer(displayWidth, digits.size.height, axisFont, digitLabels), muted);
-    // The whole chart block sits this many points higher, closer to the main time: the free space moves to the very bottom.
-    widget.addSpacer(CHART_LIFT);
-  } else body.addSpacer();
+    return text;
+  };
+  if (clearMessage) {
+    // No outages until the end of the day: instead of the big text, a random "vyshyvanka" ornament made of the same
+    // pixel tiles as the timeline (drawn white, tinted: white in the dark theme, dark gray in the light one).
+    const pitch = (surfaceWidth - SIDE_PADDING * 2) * ((timelineX(1) - timelineX(0)) / 48) / 600;
+    const ornamentImage = embroideryImage(pitch);
+    const ornament = main.addImage(ornamentImage);
+    ornament.imageSize = new Size(ornamentImage.size.width, ornamentImage.size.height);
+    ornament.tintColor = themeColor("3A3F4B", "FFFFFF");
+  } else outline(addText(main, view.value, /^\d{2}:\d{2}$/.test(view.value) ? timeFont : 22, timeInk, true, true));
+  if (/^\d{2}:\d{2}$/.test(view.detail)) {
+    main.addSpacer(timeGap);
+    addText(main, "—", 22, muted);
+    main.addSpacer(timeGap);
+    outline(addText(main, view.detail, timeFont, timeInk, true, true));
+  }
+  if (lengthText) {
+    // The length sits in a column of exactly the same width as the pad on the left, so the time range is centered precisely.
+    const lengthColumn = main.addStack();
+    lengthColumn.size = new Size(lengthPad, Math.ceil(timeSize * 1.22));
+    lengthColumn.centerAlignContent();
+    lengthColumn.addSpacer(timeGap);
+    addText(lengthColumn, lengthText, lengthSize, muted);
+    lengthColumn.addSpacer();
+  }
+  main.addSpacer();
+  const subtitle = view.following || (/^\d{2}:\d{2}$/.test(view.detail) ? "" : view.detail);
+  if (subtitle && !showTomorrow) {
+    body.addSpacer(3);
+    const following = body.addStack();
+    following.addSpacer();
+    addText(following, subtitle, 12, muted);
+    following.addSpacer();
+  }
+  // Small fixed gap below instead of a flexible one: pushes the time block down toward the divider line.
+  body.addSpacer(); // free space goes below the middle block, above the divider
+  // Second "note": the timeline, separated from the first by a hairline.
+  addDivider(widget);
+  const chartSection = widget.addStack();
+  chartSection.layoutVertically();
+  chartSection.setPadding(2, SIDE_PADDING, showTomorrow ? 5 : 6, SIDE_PADDING); // bottom padding keeps the hour numbers off the widget edge
+  // With tomorrow's chart below, the ruler is drawn once under the second bar, so today's graphic has no ruler.
+  const graphic = showTomorrow
+    ? timeline(data.cells, MARKER_HEADROOM)
+    : timelineGraphic(data.cells);
+  const displayWidth = surfaceWidth - SIDE_PADDING * 2;
+  const addChartFrame = image => {
+    const frame = chartSection.addStack();
+    frame.size = new Size(displayWidth, displayWidth * image.size.height / image.size.width);
+    frame.setPadding(0, 0, 0, 0);
+    frame.backgroundImage = image;
+    return frame;
+  };
+  // Match both native frames so Scriptable scales the bars the same way.
+  // The red marker is drawn into the bar image itself; only the outage labels sit on a separate tinted layer.
+  const markerCtx = new DrawContext();
+  markerCtx.size = new Size(600, 600 * graphic.size.height / graphic.size.width);
+  markerCtx.opaque = false;
+  markerCtx.respectScreenScale = true;
+  markerCtx.drawImageInRect(graphic, new Rect(0, 0, markerCtx.size.width, markerCtx.size.height));
+  // The marker follows the current state: green while the power is on, red while it is off.
+  const markerColor = {on: "34D058", off: MARKER.color, possible: "FFB020", unknown: "8E8E93"}[view.state] || MARKER.color;
+  markerCtx.drawImageInRect(timelineMarker(graphic, p.time, markerColor), new Rect(0, 0, markerCtx.size.width, markerCtx.size.height));
+  let chart;
+  if (showTomorrow) {
+    // Both bars (and the ruler) are drawn into ONE image with one labels layer, so they are scaled identically.
+    const nextGraphic = timeline(nextCells, PLAIN_HEADROOM, {ticks: true, ruler: true});
+    const h1 = 600 * graphic.size.height / graphic.size.width, h2 = 600 * nextGraphic.size.height / nextGraphic.size.width;
+    const combo = new DrawContext();
+    combo.size = new Size(600, h1 + h2);
+    combo.opaque = false;
+    combo.respectScreenScale = true;
+    combo.drawImageInRect(markerCtx.getImage(), new Rect(0, 0, 600, h1));
+    combo.drawImageInRect(nextGraphic, new Rect(0, h1, 600, h2));
+    chart = addChartFrame(combo.getImage());
+    const scale = displayWidth / 600;
+    const labels = new DrawContext();
+    labels.size = new Size(displayWidth, chart.size.height);
+    labels.opaque = false;
+    labels.respectScreenScale = true;
+    drawChartLabels(labels, data.cells, MARKER_HEADROOM, scale, "Сьогодні", 0);
+    drawChartLabels(labels, nextCells, PLAIN_HEADROOM, scale, "Завтра", h1 * chart.size.height / (h1 + h2));
+    addTintedLayer(chart, labels.getImage(), muted);
+  } else {
+    chart = addChartFrame(markerCtx.getImage());
+    addLabelsLayer(chart, graphic, data.cells, MARKER_HEADROOM, muted, bothClear ? "Сьогодні та завтра без відключень" : "");
+  }
+  const axisFont = showTomorrow ? 12 : 11; // a bit smaller when there is only one timeline
+  const digitLabels = ["00:00", "03:00", "06:00", "09:00", "12:00", "15:00", "18:00", "21:00", "24:00"].map((time, i) => {
+    let label = showTomorrow ? time.slice(0, 2) : displayTimes(time).replace(/[:.][0٠۰]{2}(?![0-9٠-٩۰-۹])/u, "");
+    if (i === 8 && /^\p{Number}+$/u.test(label)) label = "24";
+    return label.match(/\p{Number}+/u)?.[0] || label;
+  });
+  const digits = chartSection.addStack();
+  digits.size = new Size(displayWidth, Math.round(axisFont * 1.25));
+  digits.setPadding(0, 0, 0, 0);
+  addTintedLayer(digits, axisDigitsLayer(displayWidth, digits.size.height, axisFont, digitLabels), muted);
+  // The whole chart block sits this many points higher, closer to the main time: the free space moves to the very bottom.
+  widget.addSpacer(CHART_LIFT);
   return host;
 }
 
@@ -1712,28 +1705,25 @@ async function buildWidget(settings = {}) {
   let data = null, error = "";
   // Both requests start at once, so the widget stays well inside iOS's time limit for a refresh (a widget that runs
   // too long is killed and iOS keeps showing the old picture with a reload button).
-  const alertsPromise = fetchAlertLevel(Date.now(), paramKey || ALERTS_API_KEY).catch(e => ({level: null, since: "", retryAt: 0, error: false}));
+  const alertsPromise = fetchAlertLevel(Date.now(), paramKey || ALERTS_API_KEY).catch(e => ({level: null, since: "", retryAt: 0, error: true, denied: false}));
   if (!/^\d{1,2}\.\d{1,2}$/.test(queue)) error = "Вкажіть чергу в Parameter віджета, напр. 4.2";
   else {
     try {
       data = await getSchedule(queue, now);
       if (!data) error = "Не вдалося отримати дані";
-    } catch (e) { console.log(e.message); error = e.userMessage || "Не вдалося прочитати дані"; }
+    } catch (e) { console.log(e.message); error = "Не вдалося прочитати дані"; }
   }
-  if (REMINDERS && data && Array.isArray(data.cells) && data.cells.length === 48 && !data.emergency) {
+  if (REMINDERS && data && Array.isArray(data.cells) && data.cells.length === 48) {
     try { await scheduleReminders(data, queue, now); } catch (e) { console.log(`Reminders: ${e.message}`); }
   }
   const alerts = await alertsPromise;
   const built = makeWidget(data, /^\d{1,2}\.\d{1,2}$/.test(queue) ? queue : "?", Date.now(), error, {...settings, alertLevel: ALERT_PREVIEW || alerts.level, alertSince: alerts.since, alertError: ALERT_PREVIEW ? false : alerts.error});
-  // After a 429 (or inside the 1-minute window) ask iOS to refresh right when requests are allowed again.
-  // With a key, ask iOS for a refresh at a random moment within the next ALERT_REFRESH_WINDOW (2 minutes),
-  // otherwise a new alert would wait for the schedule's own, much later, refresh time.
-  const alertKey = paramKey || ALERTS_API_KEY;
-  if (alertKey && built.refreshAfterDate) {
-    built.refreshAfterDate = new Date(Math.min(built.refreshAfterDate.getTime(), Date.now() + Math.max(30000, Math.random() * ALERT_REFRESH_WINDOW)));
-  }
-  if (alerts.retryAt && built.refreshAfterDate) {
-    built.refreshAfterDate = new Date(Math.min(built.refreshAfterDate.getTime(), Math.max(alerts.retryAt, Date.now() + 60000)));
+  // With a key ask iOS for an earlier refresh, otherwise a new alert would wait for the schedule's own refresh time.
+  // During an alert (or while its state is unknown) the short window is used, but never before the API allows a request again.
+  if (paramKey || ALERTS_API_KEY) {
+    const [from, to] = alerts.level || (alerts.error && !alerts.denied) ? ALERT_REFRESH_ACTIVE : ALERT_REFRESH_CALM;
+    const at = Math.max(Date.now() + (from + Math.random() * (to - from)) * 60000, alerts.retryAt);
+    built.refreshAfterDate = new Date(Math.min(built.refreshAfterDate.getTime(), at));
   }
   return built;
 }
